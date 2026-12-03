@@ -963,6 +963,23 @@ document.addEventListener('keydown', e=>{
 <div class="panel" id="pdl-panel-generate" style="display:none">
   <div class="action-bar">
     <button class="btn success" id="btn-pdl-compute">⚡ Compute &amp; Show Results</button>
+    <div id="pdl-phone-source-warn" style="margin-top:8px;font-size:12px;display:none"></div>
+    <script>
+      // Show phone-source status once panel is visible
+      document.getElementById('pdl-panel-generate').addEventListener('transitionend',pdlUpdatePhoneSourceWarn);
+      function pdlUpdatePhoneSourceWarn(){
+        const el = document.getElementById('pdl-phone-source-warn');
+        if(!el) return;
+        const hasGSheet = state.phoneMap && state.phoneMap.length > 0;
+        if(hasGSheet){
+          el.style.display='';
+          el.innerHTML=`<span style="color:#6ee7b7">✓ Role mapping: using <b>${state.phoneMap.length}</b> phones from Google Sheet (current numbers)</span>`;
+        } else {
+          el.style.display='';
+          el.innerHTML=`<span style="color:#fbbf24">⚠️ Role mapping: using <b>built-in</b> phone list — if inspector numbers changed, <a href="#" onclick="document.getElementById('btn-fetch-phone-map').click();return false" style="color:#fbbf24;text-decoration:underline">fetch the Google Sheet</a> first so DR/JR counts are correct.</span>`;
+        }
+      }
+    </script>
   </div>
 </div>
 
@@ -3984,11 +4001,27 @@ async function loadMaster(file){
 
     // Detect column names from first row
     const cols = Object.keys(rows[0]);
-    const colBlock = cols.find(c=>c.includes('ஒன்றியத்தின்')) || cols.find(c=>c.toLowerCase().includes('block'));
-    const colSociety = cols.find(c=>c.includes('கூட்டுறவு') && c.includes('நிறுவன')) || cols.find(c=>c.toLowerCase().includes('society'));
-    const colShopCode = cols.find(c=>c.trim().startsWith('கடை குறியீடு') && !c.includes('.')) || cols.find(c=>c.toLowerCase().includes('shop_code')||c.toLowerCase().includes('shop code'));
-    const colShopName = cols.find(c=>c.includes('நியாய') && c.includes('கடையின்')) || cols.find(c=>c.toLowerCase().includes('shop_name'));
-    const colType = cols.find(c=>c.includes('முழுநேரம்')) || cols.find(c=>c.toLowerCase().includes('ft')||c.toLowerCase().includes('type'));
+    // Block column: accepts both old (ஒன்றியத்தின்) and new (ஒன்றியம்) spellings
+    const colBlock = cols.find(c=>c.includes('ஒன்றியத்தின்'))
+                  || cols.find(c=>c==='ஒன்றியம்' || c.startsWith('ஒன்றியம்'))
+                  || cols.find(c=>c.toLowerCase().includes('block'));
+    const colSociety = cols.find(c=>c.includes('கூட்டுறவு') && c.includes('நிறுவன'))
+                     || cols.find(c=>c.toLowerCase().includes('society'));
+    // Shop code: col1 in this file = 'கடை குறியீடு எண்' (first occurrence, before XLSX dedup adds _1/_2)
+    // After XLSX dedup, the FIRST occurrence keeps the original name; later ones get _1, _2 suffix.
+    const colShopCode = cols.find(c=>c==='கடை குறியீடு எண்')
+                     || cols.find(c=>c.trim().startsWith('கடை குறியீடு') && !/_\d+$/.test(c.trim()))
+                     || cols.find(c=>c.toLowerCase().includes('shop_code')||c.toLowerCase().includes('shop code'));
+    const colShopName = cols.find(c=>c.includes('நியாய') && c.includes('கடையின்'))
+                     || cols.find(c=>c.toLowerCase().includes('shop_name'));
+    const colType = cols.find(c=>c.includes('முழுநேரம்'))
+                 || cols.find(c=>c.toLowerCase().includes('ft')||c.toLowerCase().includes('type'));
+    // Urban/Rural column
+    const colUrban = cols.find(c=>c.includes('நகர்புறம்'))
+                  || cols.find(c=>c.toLowerCase().includes('urban'));
+    // Cards count
+    const colCards = cols.find(c=>c.includes('குடும்ப அட்டைகளின்'))
+                  || cols.find(c=>c.toLowerCase().includes('card'));
 
     if(!colBlock || !colShopCode){
       throw new Error('Could not detect Block / Shop Code column. Found: '+cols.join(', '));
@@ -5262,36 +5295,51 @@ document.getElementById('btn-pdl-compute').addEventListener('click',computePdl);
 function computePdl(){
   if(!pdl.misRows){toast('Upload MIS first',true);return}
 
-  // Two-tier role mapping:
-  //   REGULAR_ROLE_MAP — for CSR/DR/JR Inspected counts (only 23 phones: 21 block staff + 1 DR PDS + 1 JR)
-  //   DEPT_PHONES — for squad/flying squad (ALL 44 dept phones)
-  const REGULAR_ROLE_MAP = {
-    // JR (1)
-    '7338749500':'JR',
-    // DR PDS (1) — only DR PDS counts; DRCS is "other"
-    '7338749504':'DR',
-    // CSR PDS Block Staff (15)
-    '7338749524':'CSR','7338749525':'CSR','7338749526':'CSR','7338749527':'CSR',
-    '7338749528':'CSR','7338749529':'CSR','7338749530':'CSR','7338749531':'CSR',
-    '7338749532':'CSR','7338749533':'CSR','7338749534':'CSR','7338749535':'CSR',
-    '7338749536':'CSR','7338749537':'CSR','7338749538':'CSR',
-    // SI Block Staff (6) — also counted as CSR (block staff for regular inspection)
-    '7338749539':'CSR','7338749540':'CSR','7338749541':'CSR',
-    '7458968899':'CSR','8457896987':'CSR','8541478968':'CSR'
-  };
+  // Two-tier role mapping built DYNAMICALLY from state.phoneMap (Google Sheet):
+  //   REGULAR_ROLE_MAP — for CSR/DR/JR Inspected counts
+  //   DEPT_PHONES      — for squad/flying squad (ALL department phones)
+  //
+  // Role detection from designation keywords (Tamil):
+  //   இணைப்பதிவாளர்  → JR
+  //   துணைப்பதிவாளர் (பொவிதி) → DR  (only PDS; DRCS = "other")
+  //   Block names (21 blocks) → CSR
+  //   All others in phoneMap → dept-eligible (squad only, not in REGULAR_ROLE_MAP)
+  //
+  // Falls back to built-in if Google Sheet not yet loaded.
+  const REGULAR_ROLE_MAP = {};
+  const DEPT_PHONES = new Set();
 
-  // ALL 44 department phones — used only for Flying Squad shop counting
-  const DEPT_PHONES = new Set([
-    ...Object.keys(REGULAR_ROLE_MAP),
-    // Other dept staff (squad-eligible only)
-    '7338749502','7338749503', // DRCS Tvm, DRCS Cheyyar
-    '7338749523',              // CSR PDS Supt
-    // CSR Field staff (19)
-    '7338749505','7338749506','7338749507','7338749508','7338749509',
-    '7338749510','7338749511','7338749512','7338749513','7338749514',
-    '7338749515','7338749516','7338749517','7338749518','7338749519',
-    '7338749520','7338749521','7338749522'
-  ]);
+  const phoneSource = (state.phoneMap && state.phoneMap.length > 0)
+    ? state.phoneMap          // ← Google Sheet (updated numbers)
+    : BUILT_IN_PHONE_MAP;    // ← fallback: hardcoded list in JS
+
+  phoneSource.forEach(entry=>{
+    const phone = String(Math.round(Number(entry.phone||0)));
+    if(!phone || phone==='0' || phone==='NaN') return;
+    const desig = String(entry.designation||entry.post||'').trim();
+
+    DEPT_PHONES.add(phone);   // every dept phone is squad-eligible
+
+    if(/இணைப்பதிவாளர்/u.test(desig)){
+      REGULAR_ROLE_MAP[phone] = 'JR';
+    } else if(/துணைப்பதிவாளர்.*பொவிதி|DR.*PDS|DR PDS/iu.test(desig)){
+      REGULAR_ROLE_MAP[phone] = 'DR';
+    } else if(
+      // Block staff: designation is a block name or contains HQ/block keywords
+      /HQ|block|திருவண்ணாமலை|போளூர்|செங்கம்|வந்தவாசி|செய்யார்|சேத்துபட்டு|ஆரணி|வெம்பாக்கம்|தண்டராம்பட்டு|கலசப்பாக்கம்|ஜமுனா|புதுப்பாளையம்|கீழ்பென்னாத்தூர்|தெள்ளார்|பெரணமல்லூர்|thurinjapuram|chengam|polur|vandavasi|kilpennathur|cheyyar|chetpet|arani|vembakkam|thellar|jamunamarathur|anakavoor/iu.test(desig)
+      || /Ic\b|I\/c/i.test(desig)
+    ){
+      REGULAR_ROLE_MAP[phone] = 'CSR';
+    }
+    // DRCS, Supt, Field staff, SI (non-block) → DEPT_PHONES only (not REGULAR_ROLE_MAP)
+  });
+
+  // If phoneMap gave us no JR or DR at all (empty / misconfigured), log a warning
+  const hasJR = Object.values(REGULAR_ROLE_MAP).some(r=>r==='JR');
+  const hasDR = Object.values(REGULAR_ROLE_MAP).some(r=>r==='DR');
+  if(!hasJR || !hasDR){
+    console.warn(`[PDL] Role map incomplete — JR found:${hasJR}, DR found:${hasDR}. Phone source: ${state.phoneMap?.length||0} GSheet entries, ${BUILT_IN_PHONE_MAP.length} built-in entries`);
+  }
 
   const roleMap = REGULAR_ROLE_MAP;
 
